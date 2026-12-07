@@ -8,7 +8,7 @@ description = "Graphical monitor settings for the NIRUX desktop"
 
 [dependencies]
 # Without the TOML parser: NIRUDISPLAY has no other use for one (about 200 KB).
-nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.4.0", default-features = false }
+nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.5.0", default-features = false }
 x11rb = { version = "0.13", features = ["randr"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

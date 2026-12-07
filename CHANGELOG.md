@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 (unreleased)
+## 0.5.0 (2026-12-07)
 
 - The window is built on NIRUKIT, the toolkit the NIRUX GUI apps share:
   the theme, the suite font, drawing and the event loop come from the kit
