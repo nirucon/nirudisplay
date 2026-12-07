@@ -18,10 +18,12 @@ The suite's key standard and look from NIRUKIT 0.6.0 (`nirukit::keys`,
 - All earlier keys keep working: `Esc`, `Q`, `Tab`, `Shift+Tab`, the arrows
   and `Shift` with them, `Enter`, keypad `Enter`, `Space`, PgUp/PgDn, `I`,
   `R`, `Ctrl+Z`, `Ctrl+S`, `0`, and `Enter`/`Y`, `Esc`/`N`, `K`, `R` in a
-  question. Letter keys still work with Caps Lock. Ctrl or Alt held with a
-  key that has no Ctrl or Alt binding (for example `Ctrl+Left`, `Alt+I`)
-  no longer does what the bare key does; those never were keys of their
-  own.
+  question. Letter keys still work with Caps Lock. A key with modifiers
+  the table does not list does what it did in 0.5.0 (for example
+  `Ctrl+Left` moves 1 px, `Alt+I` identifies, `Shift+Esc` closes,
+  `Ctrl+Tab` moves the focus): those are read as before, by the key's
+  base symbol. Only Super combinations no longer reach NIRUDISPLAY, since
+  the window manager owns Super.
 - HiDPI: the window lays out in logical pixels and draws them at the
   suite's scale (`NIRU_UI_SCALE`, `ui_scale` in
   `~/.config/niruwm/appearance.toml`, else `Xft.dpi`), and opens at its

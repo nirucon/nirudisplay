@@ -67,6 +67,56 @@ const K_HOME: u32 = 0xff50;
 const K_END: u32 = 0xff57;
 const K_SPACE: u32 = 0x0020;
 const K_KP_ENTER: u32 = 0xff8d;
+// The keys NIRUDISPLAY 0.5 read by their base symbol, whatever the
+// modifiers (see `legacy_key`).
+const K_F1: u32 = 0xffbe;
+const K_Q: u32 = b'q' as u32;
+const K_I: u32 = b'i' as u32;
+const K_R: u32 = b'r' as u32;
+const K_Z: u32 = b'z' as u32;
+const K_S: u32 = b's' as u32;
+const K_K: u32 = b'k' as u32;
+const K_0: u32 = b'0' as u32;
+const K_N: u32 = b'n' as u32;
+const K_Y: u32 = b'y' as u32;
+
+/// The keys as NIRUDISPLAY 0.5 read them (the base symbol, any modifier
+/// but the ones it checked), for a key the table has no entry for: Alt+i,
+/// Shift+0, Ctrl+Tab, Shift+Esc and the like keep doing what they did.
+/// `key` is the base symbol (keypad Enter already as Enter). Super is the
+/// window manager's and is never passed here.
+fn legacy_key(key: u32, ctrl: bool, shift: bool) -> Option<K> {
+    Some(match key {
+        K_ESCAPE => K::Close,
+        K_Q => K::Quit,
+        K_F1 => K::Help,
+        K_Z if ctrl => K::Undo,
+        K_S if ctrl => K::SaveAs,
+        K_I if !ctrl => K::Identify,
+        K_R if !ctrl => K::Reload,
+        K_0 if !ctrl => K::ResetZoom,
+        K_TAB if shift => K::PrevFocus,
+        K_TAB => K::NextFocus,
+        K_PAGEUP => K::PageUp,
+        K_PAGEDOWN => K::PageDown,
+        K_LEFT | K_RIGHT | K_UP | K_DOWN if shift => K::ArrowFar,
+        K_LEFT | K_RIGHT | K_UP | K_DOWN => K::Arrow,
+        K_RETURN => K::Enter,
+        K_SPACE => K::Press,
+        _ => return None,
+    })
+}
+
+/// The keys of a question as NIRUDISPLAY 0.5 read them (any modifier).
+fn legacy_question(key: u32) -> Option<Q> {
+    Some(match key {
+        K_ESCAPE | K_N => Q::No,
+        K_RETURN | K_Y => Q::Yes,
+        K_K => Q::Keep,
+        K_R => Q::Revert,
+        _ => return None,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -5582,7 +5632,10 @@ fn handle_event(
             if lp.help.key(&k) {
                 return Ok(());
             }
-            let act = lp.keys.lookup(&k);
+            let act = lp
+                .keys
+                .lookup(&k)
+                .or_else(|| (!k.logo).then(|| legacy_key(key, ctrl, k.shift)).flatten());
             // F1 always shows the keys; `?` types in the name field.
             if act == Some(K::Help) && (k.ch != Some('?') || state.name_mode.is_none()) {
                 lp.help.show();
@@ -5638,7 +5691,11 @@ fn handle_event(
             }
             if let Some(confirm) = &state.confirm {
                 let preview = matches!(confirm, Confirm::ClosePreview);
-                match lp.question.lookup(&k) {
+                let answer = lp
+                    .question
+                    .lookup(&k)
+                    .or_else(|| (!k.logo).then(|| legacy_question(key)).flatten());
+                match answer {
                     Some(Q::No) => {
                         state.confirm = None;
                     }
@@ -6254,6 +6311,35 @@ fn activate(app: &mut App, state: &mut State, ui: &Ui, action: Hit) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keys_of_0_5_with_modifiers_still_work() {
+        // Shift+Esc, Alt+q, Ctrl+Tab, Alt+i, Shift+0, Ctrl+arrows: what
+        // they did before the key table.
+        assert_eq!(legacy_key(K_ESCAPE, false, true), Some(K::Close));
+        assert_eq!(legacy_key(K_Q, false, false), Some(K::Quit));
+        assert_eq!(legacy_key(K_F1, true, false), Some(K::Help));
+        assert_eq!(legacy_key(K_TAB, true, false), Some(K::NextFocus));
+        assert_eq!(legacy_key(K_TAB, true, true), Some(K::PrevFocus));
+        assert_eq!(legacy_key(K_I, false, false), Some(K::Identify));
+        assert_eq!(legacy_key(K_0, false, true), Some(K::ResetZoom));
+        assert_eq!(legacy_key(K_Z, true, true), Some(K::Undo));
+        assert_eq!(legacy_key(K_S, true, true), Some(K::SaveAs));
+        assert_eq!(legacy_key(K_LEFT, true, false), Some(K::Arrow));
+        assert_eq!(legacy_key(K_LEFT, true, true), Some(K::ArrowFar));
+        assert_eq!(legacy_key(K_PAGEDOWN, false, true), Some(K::PageDown));
+        assert_eq!(legacy_key(K_RETURN, false, true), Some(K::Enter));
+        assert_eq!(legacy_key(K_SPACE, true, false), Some(K::Press));
+        // Ctrl with i, r or 0 never did anything.
+        assert_eq!(legacy_key(K_I, true, false), None);
+        assert_eq!(legacy_key(K_R, true, false), None);
+        assert_eq!(legacy_key(K_0, true, false), None);
+        assert_eq!(legacy_question(K_N), Some(Q::No));
+        assert_eq!(legacy_question(K_ESCAPE), Some(Q::No));
+        assert_eq!(legacy_question(K_Y), Some(Q::Yes));
+        assert_eq!(legacy_question(K_K), Some(Q::Keep));
+        assert_eq!(legacy_question(K_R), Some(Q::Revert));
+    }
 
     fn output(name: &str, x: i32, y: i32, mode: &str) -> DraftOutput {
         DraftOutput {
