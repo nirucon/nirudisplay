@@ -3072,7 +3072,7 @@ impl App {
                         let keep = cv.clip();
                         cv.set_clip(keep.intersect(r));
                         let size = t.size(*size);
-                        t.draw_subpixel(cv, r.x as f32, r.y + size.ascent, s, size, *fg);
+                        t.draw_subpixel(cv, r.x as f32, (r.y + size.ascent) as f32, s, size, *fg);
                         cv.set_clip(keep);
                     }
                 }
@@ -3637,7 +3637,14 @@ impl App {
                 cv.fill(Rect::new(0, 0, w, height), bg);
                 if let Some(t) = self.text.borrow_mut().as_mut() {
                     let px = t.size(size);
-                    t.draw_subpixel(&mut cv, 0.0, px.ascent, &label, px, self.palette.background);
+                    t.draw_subpixel(
+                        &mut cv,
+                        0.0,
+                        px.ascent as f32,
+                        &label,
+                        px,
+                        self.palette.background,
+                    );
                 }
                 let x = (i32::from(rect.width) - w) / 2;
                 c.put_image(
