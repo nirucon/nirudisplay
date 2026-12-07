@@ -92,6 +92,9 @@ nirudisplay --help
 
 | Key | Action |
 |---|---|
+| `?` / `F1` | Show the keys (in the name field `?` types; `F1` always works) |
+| `Esc` | Close the top layer: cancel a drag, clear the focus, revert this window's preview, then close |
+| `Ctrl+Q` / `Ctrl+W` / `Q` | Close (asks first during a preview or with unsaved changes) |
 | `Tab` / `Shift+Tab` | Move focus (`Esc` clears it) |
 | Arrows (`Shift` for 10 px) | Move the selected screen when no property control is focused |
 | `Space` / `Enter` | Activate the focused control |
@@ -103,9 +106,12 @@ nirudisplay --help
 | `Ctrl+Z` | Undo a draft change |
 | `Ctrl+S` | Save as… |
 | `0` | Fit the canvas |
-| `F1` | Help |
-| `Esc` / `Q` | Close |
 | During a preview: `Enter` / `Esc` | Keep / Revert |
+
+The help overlay is drawn from the same key table the window dispatches
+from, so it always matches the keys. With `NIRU_UI_SCALE` or `ui_scale` in
+`~/.config/niruwm/appearance.toml` (else `Xft.dpi`) the window follows the
+suite's HiDPI scale.
 
 Closing the window during a preview asks **Keep layout**, **Revert** or Cancel;
 closing never reverts silently. Closing with unsaved changes asks first.

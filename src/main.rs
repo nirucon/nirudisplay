@@ -5,6 +5,7 @@
 
 mod backend;
 mod keyboard;
+mod keymap;
 mod theme;
 mod watch;
 mod window;

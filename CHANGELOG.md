@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased (p5-kit2): 0.6.0
+
+The suite's key standard and look from NIRUKIT 0.6.0 (`nirukit::keys`,
+`nirukit::look`); needs NIRUKIT 0.6.0.
+
+- `?` and `F1` open the suite's help overlay with every key, drawn from the
+  same key table the window dispatches from (`src/keymap.rs`), so the help
+  and the keys cannot drift apart. It replaces the hand-drawn F1 page; the
+  mouse tips of that page are now in the lines of the keys they belong to.
+  `Esc`, `?`, `F1`, `q` or a click outside closes it, and the arrows and
+  PgUp/PgDn scroll it in a small window. In the "Save as" name field `?`
+  still types; `F1` always shows the keys.
+- `Ctrl+Q` and `Ctrl+W` close the window like `Q` (asking first during a
+  preview or with unsaved changes); while an action runs they close at once,
+  like `Esc`.
+- All earlier keys keep working: `Esc`, `Q`, `Tab`, `Shift+Tab`, the arrows
+  and `Shift` with them, `Enter`, keypad `Enter`, `Space`, PgUp/PgDn, `I`,
+  `R`, `Ctrl+Z`, `Ctrl+S`, `0`, and `Enter`/`Y`, `Esc`/`N`, `K`, `R` in a
+  question. Letter keys still work with Caps Lock. Ctrl or Alt held with a
+  key that has no Ctrl or Alt binding (for example `Ctrl+Left`, `Alt+I`)
+  no longer does what the bare key does; those never were keys of their
+  own.
+- HiDPI: the window lays out in logical pixels and draws them at the
+  suite's scale (`NIRU_UI_SCALE`, `ui_scale` in
+  `~/.config/niruwm/appearance.toml`, else `Xft.dpi`), and opens at its
+  size times that scale. At scale 1 nothing changes: the 33 golden images
+  other than help match 0.5.0.
+- Errors from `niructl` read "Could not preview the layout: REASON" (save,
+  rename, delete, keep, revert and the rest likewise), and an empty profile
+  list says "No saved profiles yet: press Ctrl+S to save the layout".
+- The focus ring uses the suite's ring width (the same 2 px as before).
+
 ## 0.5.0 (2026-12-07)
 
 - The window is built on NIRUKIT, the toolkit the NIRUX GUI apps share:

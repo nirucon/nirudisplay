@@ -4,8 +4,11 @@
 //! sends that draft through the same preview/keep/revert transaction the CLI
 //! and the launcher use. It owns no profile store and runs no display daemon.
 
+use crate::keymap::{self, K, Q};
 use crate::{backend, keyboard, theme, watch};
 use nirukit::canvas::{Canvas as Tile, Rect};
+use nirukit::keys::{Help, Keymap};
+use nirukit::look;
 use nirukit::shell::{self, Frame, Redraw};
 use nirukit::text::Text;
 use nirukit::x::{Kind, Pointer, X};
@@ -64,16 +67,6 @@ const K_HOME: u32 = 0xff50;
 const K_END: u32 = 0xff57;
 const K_SPACE: u32 = 0x0020;
 const K_KP_ENTER: u32 = 0xff8d;
-const K_F1: u32 = 0xffbe;
-const K_Q: u32 = b'q' as u32;
-const K_I: u32 = b'i' as u32;
-const K_R: u32 = b'r' as u32;
-const K_Z: u32 = b'z' as u32;
-const K_S: u32 = b's' as u32;
-const K_K: u32 = b'k' as u32;
-const K_0: u32 = b'0' as u32;
-const K_N: u32 = b'n' as u32;
-const K_Y: u32 = b'y' as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -309,6 +302,22 @@ pub enum After {
 }
 
 impl After {
+    /// What the job does, for "Could not ...: reason".
+    fn action(&self) -> &'static str {
+        match self {
+            After::Reload { .. } => "read the display state",
+            After::Preview { .. } => "preview the layout",
+            After::Keep { .. } => "keep the layout",
+            After::Revert { .. } => "revert the layout",
+            After::Save { update: true, .. } => "update the profile",
+            After::Save { .. } => "save the profile",
+            After::Rename { .. } => "rename the profile",
+            After::Delete { .. } => "delete the profile",
+            After::Startup { .. } => "change the login profile",
+            After::Automatic { .. } => "change automatic switching",
+        }
+    }
+
     fn background(&self) -> bool {
         matches!(
             self,
@@ -549,14 +558,14 @@ impl State {
                 Some(status)
             }
             Err(err) => {
-                self.set_message(err, true);
+                self.set_message(look::could_not("read the display state", &err), true);
                 None
             }
         };
         let failed = match done.result {
             Ok(()) => false,
             Err(err) => {
-                self.set_message(err, true);
+                self.set_message(look::could_not(done.after.action(), &err), true);
                 true
             }
         };
@@ -2927,6 +2936,26 @@ enum Op {
     Clip(Rect),
 }
 
+/// A logical rectangle in the window's pixels at `scale`: both edges are
+/// rounded, so neighbours still meet without a seam. Unchanged at 1.
+fn scaled(r: Rect, scale: f32) -> Rect {
+    if scale == 1.0 {
+        return r;
+    }
+    let edge = |v: i32| (v as f32 * scale).round() as i32;
+    let (x, y) = (edge(r.x), edge(r.y));
+    Rect::new(x, y, edge(r.x + r.w) - x, edge(r.y + r.h) - y)
+}
+
+/// Window pixels back to logical ones (the pointer), at `scale`.
+fn unscaled(v: i16, scale: f32) -> i16 {
+    if scale == 1.0 {
+        v
+    } else {
+        (f32::from(v) / scale).round() as i16
+    }
+}
+
 fn rect_of(r: Rectangle) -> Rect {
     Rect::new(
         i32::from(r.x),
@@ -2961,9 +2990,9 @@ impl Aux {
 
 /// Centre the first window on the screen. A floating dialog that starts at
 /// 0,0 looks like a utility popup under the bar, not a settings window.
-pub fn initial_position(screen_width: u16, screen_height: u16) -> (i16, i16) {
-    let x = (i32::from(screen_width) - i32::from(WIDTH)) / 2;
-    let y = (i32::from(screen_height) - i32::from(HEIGHT)) / 2;
+pub fn initial_position_at(screen_width: u16, screen_height: u16, scale: f32) -> (i16, i16) {
+    let x = (i32::from(screen_width) - look::px_at(i32::from(WIDTH), scale)) / 2;
+    let y = (i32::from(screen_height) - look::px_at(i32::from(HEIGHT), scale)) / 2;
     (x.max(0) as i16, y.max(0) as i16)
 }
 
@@ -3049,14 +3078,16 @@ impl App {
         let _ = self.paint(state, &ui, help);
     }
 
-    /// Paint the recorded frame into one tile.
-    fn replay(&self, cv: &mut Tile) {
+    /// Paint the recorded frame into one tile. The frame is recorded in
+    /// logical pixels; `scale` (the suite's HiDPI factor, 1 on a normal
+    /// screen) turns it into the window's pixels.
+    fn replay(&self, cv: &mut Tile, scale: f32) {
         let mut text = self.text.borrow_mut();
         cv.unclip();
         for op in self.ops.borrow().iter() {
             match op {
-                Op::Fill(r, colour) => cv.fill(*r, *colour),
-                Op::Clip(r) => cv.set_clip(*r),
+                Op::Fill(r, colour) => cv.fill(scaled(*r, scale), *colour),
+                Op::Clip(r) => cv.set_clip(scaled(*r, scale)),
                 Op::Label {
                     r,
                     text: s,
@@ -3064,6 +3095,7 @@ impl App {
                     bg,
                     size,
                 } => {
+                    let r = &scaled(*r, scale);
                     if !cv.sees(r) {
                         continue;
                     }
@@ -3071,7 +3103,7 @@ impl App {
                     if let Some(t) = text.as_mut() {
                         let keep = cv.clip();
                         cv.set_clip(keep.intersect(r));
-                        let size = t.size(*size);
+                        let size = t.size(if scale == 1.0 { *size } else { *size * scale });
                         t.draw_subpixel(cv, r.x as f32, (r.y + size.ascent) as f32, s, size, *fg);
                         cv.set_clip(keep);
                     }
@@ -3494,14 +3526,17 @@ impl App {
         )
     }
 
+    /// The focus (and hover) ring: the suite's ring width, drawn just
+    /// outside the control.
     fn ring_coloured(&self, rect: Rectangle, colour: u32) -> Result<(), String> {
+        const W: i16 = look::FOCUS_RING_WIDTH as i16;
         let outer = Rectangle {
-            x: rect.x - 2,
-            y: rect.y - 2,
-            width: rect.width + 4,
-            height: rect.height + 4,
+            x: rect.x - W,
+            y: rect.y - W,
+            width: rect.width + 2 * W as u16,
+            height: rect.height + 2 * W as u16,
         };
-        self.outline(outer, 2, colour)
+        self.outline(outer, W as u16, colour)
     }
 
     fn clip(&self, rect: Rectangle) -> Result<(), String> {
@@ -3812,8 +3847,6 @@ impl App {
             self.paint_name(state)?;
         } else if state.confirm.is_some() {
             self.paint_confirm(state)?;
-        } else if help {
-            self.paint_help()?;
         }
         self.paint_footer(state, ui, help)?;
         Ok(())
@@ -4707,7 +4740,7 @@ impl App {
             self.label(
                 ui.l.profiles.x + 8,
                 ui.l.profiles.y + 36,
-                "No saved profiles yet. Move the screens, then use Save as….",
+                &look::empty_text("saved profiles", "Ctrl+S", "save the layout"),
                 self.palette.muted,
                 11.0,
             )?;
@@ -4986,55 +5019,6 @@ impl App {
         Ok(())
     }
 
-    fn paint_help(&self) -> Result<(), String> {
-        let compact = self.w < MIN_WIDTH || self.h < MIN_HEIGHT;
-        let (x, y) = if compact { (PAD, PAD) } else { (40, 80) };
-        let rect = Rectangle {
-            x,
-            y,
-            width: self.w.saturating_sub(x as u16 * 2),
-            height: self.h.saturating_sub(y as u16 * 2),
-        };
-        self.fill(self.palette.background, rect)?;
-        self.outline(rect, 2, self.palette.accent)?;
-        self.label(
-            rect.x + 20,
-            rect.y + 16,
-            "NIRU Display",
-            self.palette.foreground,
-            20.0,
-        )?;
-        let lines = [
-            "Mouse        drag a screen; edges snap to shared borders",
-            "Tab          move between every control",
-            "Arrows       move the selected screen; Shift moves 10 px",
-            "Enter/Space  press the focused control; Enter alone previews",
-            "I            identify every screen with its number and model",
-            "R            reload the actual display state",
-            "Ctrl+Z       undo the last draft change",
-            "F1           open or close this help",
-            "Esc/Q        close; during a preview it asks: Keep layout or Revert",
-            "Profiles     click to load, double-click to preview; Save as… stores the draft",
-            "Preview      changes stay for 15 s; Keep confirms, Revert restores",
-            "Screens      click the < > buttons or use the wheel to page",
-            "Canvas       wheel zooms; middle-drag pans; 0 resets the view",
-            "Mode/Rate    click or Enter lists the choices; left/right step through them",
-        ];
-        let spacing = ((i32::from(rect.height) - 70) / lines.len() as i32).clamp(14, 22) as i16;
-        for (index, line) in lines.iter().enumerate() {
-            self.label_fit(
-                rect.x + 20,
-                rect.y + 58 + index as i16 * spacing,
-                line,
-                self.palette.muted,
-                self.palette.background,
-                12.0,
-                f32::from(rect.width) - 40.0,
-            )?;
-        }
-        Ok(())
-    }
-
     fn paint_footer(&self, state: &State, ui: &Ui, help: bool) -> Result<(), String> {
         let issues = validate_draft(&state.draft);
         let blocking = issues.iter().find(|issue| issue.blocking);
@@ -5093,7 +5077,11 @@ const PREVIEW_GRACE: Duration = Duration::from_millis(700);
 
 /// The event loop's bookkeeping outside the window and the draft.
 struct Loop {
-    help: bool,
+    /// The help overlay (`?`, `F1`), drawn from `keys`.
+    help: Help,
+    /// The keys of the window and of an open question.
+    keys: Keymap<K>,
+    question: Keymap<Q>,
     dirty: bool,
     /// RandR events, debounced into one stamp check.
     randr: watch::Debounce,
@@ -5115,7 +5103,9 @@ struct Loop {
 impl Loop {
     fn new() -> Self {
         Self {
-            help: false,
+            help: Help::default(),
+            keys: keymap::table(),
+            question: keymap::question(),
             dirty: true,
             randr: watch::Debounce::default(),
             randr_check: false,
@@ -5202,6 +5192,11 @@ pub struct Display {
     lp: Loop,
     worker: backend::Worker<After>,
     guard: watch::StampGuard,
+    /// The window's size in its own pixels; `app` lays out in logical
+    /// pixels, this divided by `scale`.
+    size: (i32, i32),
+    /// The suite's HiDPI factor the layout was made for (1 normally).
+    scale: f32,
 }
 
 impl Display {
@@ -5213,6 +5208,8 @@ impl Display {
             lp: Loop::new(),
             worker: backend::Worker::start(move || waker.wake()),
             guard: watch::StampGuard::default(),
+            size: (i32::from(WIDTH), i32::from(HEIGHT)),
+            scale: 1.0,
         }
     }
 
@@ -5227,6 +5224,7 @@ impl Display {
             lp,
             worker,
             guard,
+            ..
         } = self;
         // 1. Answers from the worker.
         while let Some(done) = worker.try_recv() {
@@ -5320,23 +5318,33 @@ impl Display {
 
 impl shell::App for Display {
     fn paint(&mut self, f: &mut Frame) {
-        self.app.replay(f.cv);
+        self.app.replay(f.cv, self.scale);
+        // The help overlay last, over everything.
+        let area = Rect::new(0, 0, self.size.0, self.size.1);
+        self.lp
+            .help
+            .paint(f, area, "NIRU Display keys", &self.lp.keys);
     }
 
     fn dirty(&mut self, out: &mut Vec<Rect>) {
-        out.push(Rect::new(
-            0,
-            0,
-            i32::from(self.app.w),
-            i32::from(self.app.h),
-        ));
+        out.push(Rect::new(0, 0, self.size.0, self.size.1));
     }
 
     fn resize(&mut self, w: i32, h: i32) {
+        // The shell calls this again when the scale changes (Xft.dpi).
+        self.size = (w, h);
+        self.scale = look::scale();
+        let logical = |v: i32| {
+            if self.scale == 1.0 {
+                v
+            } else {
+                (v as f32 / self.scale).round() as i32
+            }
+        };
         // D6: paint for the real size, even when a tiling layout makes the
         // window smaller than its minimum.
-        let w = w.clamp(1, i32::from(u16::MAX)) as u16;
-        let h = h.clamp(1, i32::from(u16::MAX)) as u16;
+        let w = logical(w).clamp(1, i32::from(u16::MAX)) as u16;
+        let h = logical(h).clamp(1, i32::from(u16::MAX)) as u16;
         if w != self.app.w || h != self.app.h {
             self.app.w = w;
             self.app.h = h;
@@ -5346,7 +5354,7 @@ impl shell::App for Display {
 
     fn prepare(&mut self, _text: &mut Text, theme: &nirukit::theme::Theme) {
         self.app.set_theme(theme);
-        self.app.record(&self.state, self.lp.help);
+        self.app.record(&self.state, self.lp.help.open);
     }
 
     fn key(&mut self, _k: &shell::KeyEv) -> Redraw {
@@ -5454,6 +5462,31 @@ impl shell::App for Display {
         if !ours {
             return None;
         }
+        // The pointer in logical pixels, as the layout is (HiDPI).
+        let s = self.scale;
+        let scaled_ev;
+        let ev = match ev {
+            _ if s == 1.0 => ev,
+            Event::ButtonPress(e) => {
+                let mut e = *e;
+                (e.event_x, e.event_y) = (unscaled(e.event_x, s), unscaled(e.event_y, s));
+                scaled_ev = Event::ButtonPress(e);
+                &scaled_ev
+            }
+            Event::ButtonRelease(e) => {
+                let mut e = *e;
+                (e.event_x, e.event_y) = (unscaled(e.event_x, s), unscaled(e.event_y, s));
+                scaled_ev = Event::ButtonRelease(e);
+                &scaled_ev
+            }
+            Event::MotionNotify(e) => {
+                let mut e = *e;
+                (e.event_x, e.event_y) = (unscaled(e.event_x, s), unscaled(e.event_y, s));
+                scaled_ev = Event::MotionNotify(e);
+                &scaled_ev
+            }
+            _ => ev,
+        };
         if let Err(err) = handle_event(&mut self.app, &mut self.state, &mut self.lp, ev) {
             eprintln!("nirudisplay: {err}");
             self.state.quit = true;
@@ -5473,16 +5506,23 @@ pub fn run(state: State, started: Instant) -> Result<(), String> {
             "cannot open a window: NIRU Display needs a 24 or 32-bit screen, this one is {depth}"
         ));
     }
-    let (x, y) = initial_position(s.width_in_pixels, s.height_in_pixels);
+    // HiDPI: the window opens at its size times the suite's scale (the
+    // shell finds the same scale again; at 1 nothing changes).
+    let scale = look::detect_scale(&c, screen);
+    let (x, y) = initial_position_at(s.width_in_pixels, s.height_in_pixels, scale);
+    let px = |v: u16| look::px_at(i32::from(v), scale);
     let mut display = Display::new(state);
     let opts = shell::Opts {
         title: APP_NAME,
         class: APP_ID,
-        size: (WIDTH, HEIGHT),
+        size: (
+            px(WIDTH).clamp(1, i32::from(u16::MAX)) as u16,
+            px(HEIGHT).clamp(1, i32::from(u16::MAX)) as u16,
+        ),
         pos: (i32::from(x), i32::from(y)),
         // Only the minimum size is advertised: a placeholder maximum made
         // NIRUWM clamp the whole dialog to a tiny window.
-        min: (i32::from(SMALLEST_WIDTH), i32::from(SMALLEST_HEIGHT)),
+        min: (px(SMALLEST_WIDTH), px(SMALLEST_HEIGHT)),
         kind: Kind::Normal,
         icon: |_| Vec::new(),
         watch: watch_dirs(),
@@ -5525,14 +5565,35 @@ fn handle_event(
                 K_KP_ENTER => K_RETURN,
                 key => key,
             };
-            let typed = keyboard::text_char(app.keys.sym(e.detail, e.state));
-            let shift = e.state.contains(KeyButMask::SHIFT);
+            let sym = app.keys.sym(e.detail, e.state);
+            let typed = keyboard::text_char(sym);
             let ctrl = e.state.contains(KeyButMask::CONTROL);
+            // The key as the suite's key tables read it.
+            let k = shell::KeyEv {
+                sym,
+                ctrl,
+                shift: e.state.contains(KeyButMask::SHIFT),
+                alt: e.state.contains(KeyButMask::MOD1),
+                logo: e.state.contains(KeyButMask::MOD4),
+                base: app.keys.syms(e.detail).first().copied().unwrap_or(0),
+                ch: typed,
+            };
+            // The help overlay holds every key while it is open.
+            if lp.help.key(&k) {
+                return Ok(());
+            }
+            let act = lp.keys.lookup(&k);
+            // F1 always shows the keys; `?` types in the name field.
+            if act == Some(K::Help) && (k.ch != Some('?') || state.name_mode.is_none()) {
+                lp.help.show();
+                return Ok(());
+            }
             if state.busy {
-                // While an action runs only Esc is accepted: it closes the
-                // window at once. niructl finishes the action on its own,
-                // and a preview stays under its watchdog.
-                if key == K_ESCAPE {
+                // While an action runs only Esc (and Ctrl+Q, Ctrl+W) is
+                // accepted: it closes the window at once. niructl finishes
+                // the action on its own, and a preview stays under its
+                // watchdog.
+                if act == Some(K::Close) || (act == Some(K::Quit) && ctrl) {
                     state.quit = true;
                 }
                 return Ok(());
@@ -5577,123 +5638,102 @@ fn handle_event(
             }
             if let Some(confirm) = &state.confirm {
                 let preview = matches!(confirm, Confirm::ClosePreview);
-                match key {
-                    K_ESCAPE | K_N => {
+                match lp.question.lookup(&k) {
+                    Some(Q::No) => {
                         state.confirm = None;
                     }
-                    K_RETURN | K_Y => confirm_action(state, 0),
-                    K_K if preview => confirm_action(state, 0),
-                    K_R if preview => confirm_action(state, 1),
+                    Some(Q::Yes) => confirm_action(state, 0),
+                    Some(Q::Keep) if preview => confirm_action(state, 0),
+                    Some(Q::Revert) if preview => confirm_action(state, 1),
                     _ => {}
                 }
-                return Ok(());
-            }
-            if lp.help {
-                lp.help = false;
                 return Ok(());
             }
             if state.popover.is_some() {
                 state.popover_key(key);
                 return Ok(());
             }
-            if layout(app.w, app.h).too_small && !matches!(key, K_ESCAPE | K_Q) {
+            if layout(app.w, app.h).too_small && !matches!(act, Some(K::Close | K::Quit)) {
                 // Nothing is drawn to act on; only closing works.
                 return Ok(());
             }
-            if key == K_ESCAPE {
-                if app.drag.is_some() {
-                    cancel_drag(app, state);
-                } else if state.focus.is_some() {
-                    state.focus = None;
-                } else if state.own_preview && state.preview_active() {
-                    // U2: Esc reverts a preview this window started.
-                    if let Err(err) = state.revert() {
-                        state.set_message(err, true);
-                    }
-                } else {
-                    request_close(state);
-                }
-                return Ok(());
-            }
-            if key == K_Q {
-                request_close(state);
-                return Ok(());
-            }
-            if key == K_F1 {
-                lp.help = true;
-                return Ok(());
-            }
-            if ctrl && key == K_Z {
-                state.undo();
-                return Ok(());
-            }
-            if ctrl && key == K_S {
-                let ui = app.ui(state);
-                activate(app, state, &ui, Hit::Save)?;
-                return Ok(());
-            }
-            if key == K_I && !ctrl {
-                if let Err(err) = app.identify(state) {
-                    state.set_message(err, true);
-                }
-                return Ok(());
-            }
-            if key == K_R && !ctrl {
-                state.request_reload(true);
-                return Ok(());
-            }
-            if key == K_0 && !ctrl {
-                app.zoom = 1.0;
-                app.pan = (0.0, 0.0);
-                state.set_message("Canvas zoom reset.", false);
-                return Ok(());
-            }
-            if key == K_TAB {
-                let ui = app.ui(state);
-                let order = focus_order(&ui);
-                if order.is_empty() {
-                    return Ok(());
-                }
-                let current = state
-                    .focus
-                    .and_then(|focus| order.iter().position(|hit| *hit == focus));
-                let next = match current {
-                    Some(index) if shift => (index + order.len() - 1) % order.len(),
-                    Some(index) => (index + 1) % order.len(),
-                    None if shift => order.len().saturating_sub(1),
-                    None => 0,
-                };
-                state.focus = order.get(next).copied();
-                app.reveal(state);
-                return Ok(());
-            }
-            if matches!(key, K_PAGEUP | K_PAGEDOWN) {
-                let ui = app.ui(state);
-                page_outputs(state, &ui, if key == K_PAGEUP { -1 } else { 1 });
-                return Ok(());
-            }
-            if matches!(key, K_LEFT | K_RIGHT | K_UP | K_DOWN) {
-                let step = if shift { 10 } else { 1 };
-                let ui = app.ui(state);
-                handle_arrows(state, &ui, key, step);
-                return Ok(());
-            }
-            if key == K_RETURN || key == K_SPACE {
-                if let Some(focus) = state.focus {
-                    let ui = app.ui(state);
-                    activate(app, state, &ui, focus)?;
-                } else if key == K_RETURN {
-                    // U2: Enter keeps a preview this window started.
-                    let result = if state.own_preview && state.preview_active() {
-                        state.keep()
+            match act {
+                Some(K::Close) => {
+                    if app.drag.is_some() {
+                        cancel_drag(app, state);
+                    } else if state.focus.is_some() {
+                        state.focus = None;
+                    } else if state.own_preview && state.preview_active() {
+                        // U2: Esc reverts a preview this window started.
+                        if let Err(err) = state.revert() {
+                            state.set_message(err, true);
+                        }
                     } else {
-                        state.apply_preview()
-                    };
-                    if let Err(err) = result {
+                        request_close(state);
+                    }
+                }
+                Some(K::Quit) => request_close(state),
+                Some(K::Undo) => state.undo(),
+                Some(K::SaveAs) => {
+                    let ui = app.ui(state);
+                    activate(app, state, &ui, Hit::Save)?;
+                }
+                Some(K::Identify) => {
+                    if let Err(err) = app.identify(state) {
                         state.set_message(err, true);
                     }
                 }
-                return Ok(());
+                Some(K::Reload) => state.request_reload(true),
+                Some(K::ResetZoom) => {
+                    app.zoom = 1.0;
+                    app.pan = (0.0, 0.0);
+                    state.set_message("Canvas zoom reset.", false);
+                }
+                Some(K::NextFocus | K::PrevFocus) => {
+                    let back = act == Some(K::PrevFocus);
+                    let ui = app.ui(state);
+                    let order = focus_order(&ui);
+                    if order.is_empty() {
+                        return Ok(());
+                    }
+                    let current = state
+                        .focus
+                        .and_then(|focus| order.iter().position(|hit| *hit == focus));
+                    let next = match current {
+                        Some(index) if back => (index + order.len() - 1) % order.len(),
+                        Some(index) => (index + 1) % order.len(),
+                        None if back => order.len().saturating_sub(1),
+                        None => 0,
+                    };
+                    state.focus = order.get(next).copied();
+                    app.reveal(state);
+                }
+                Some(K::PageUp | K::PageDown) => {
+                    let ui = app.ui(state);
+                    page_outputs(state, &ui, if act == Some(K::PageUp) { -1 } else { 1 });
+                }
+                Some(K::Arrow | K::ArrowFar) => {
+                    let step = if act == Some(K::ArrowFar) { 10 } else { 1 };
+                    let ui = app.ui(state);
+                    handle_arrows(state, &ui, key, step);
+                }
+                Some(K::Enter | K::Press) => {
+                    if let Some(focus) = state.focus {
+                        let ui = app.ui(state);
+                        activate(app, state, &ui, focus)?;
+                    } else if act == Some(K::Enter) {
+                        // U2: Enter keeps a preview this window started.
+                        let result = if state.own_preview && state.preview_active() {
+                            state.keep()
+                        } else {
+                            state.apply_preview()
+                        };
+                        if let Err(err) = result {
+                            state.set_message(err, true);
+                        }
+                    }
+                }
+                Some(K::Help) | None => {}
             }
         }
         Event::ButtonPress(e) => {
@@ -6501,10 +6541,10 @@ mod tests {
     #[test]
     fn the_first_window_starts_centered_and_stays_on_screen() {
         assert_eq!(
-            super::initial_position(1920, 1200),
+            super::initial_position_at(1920, 1200, 1.0),
             ((1920 - 1120) / 2, (1200 - 760) / 2)
         );
-        assert_eq!(super::initial_position(800, 600), (0, 0));
+        assert_eq!(super::initial_position_at(800, 600, 1.0), (0, 0));
     }
 
     #[test]
