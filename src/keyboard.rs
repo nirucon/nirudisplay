@@ -13,10 +13,7 @@
 //! `MappingNotify`, which X sends for `setxkbmap` and every other XKB map
 //! change.
 
-use x11rb::{
-    connection::Connection,
-    protocol::xproto::{ConnectionExt as _, KeyButMask},
-};
+use x11rb::protocol::xproto::KeyButMask;
 
 /// Keyboard level: base, Shift, AltGr (MOD5), then Shift+AltGr.
 pub fn keyboard_level(state: KeyButMask) -> usize {
@@ -102,8 +99,8 @@ pub fn text_char(sym: u32) -> Option<char> {
     .filter(|c| !c.is_control())
 }
 
-/// The core keyboard map, fetched once and again after `MappingNotify`
-/// instead of one round trip per key press.
+/// The core keyboard map, as NIRUKIT reads it at the start and again after
+/// `MappingNotify`, instead of one round trip per key press.
 #[derive(Clone, Debug, Default)]
 pub struct Keys {
     min: u8,
@@ -112,21 +109,6 @@ pub struct Keys {
 }
 
 impl Keys {
-    pub fn load(c: &impl Connection) -> Result<Self, String> {
-        let setup = c.setup();
-        let (min, max) = (setup.min_keycode, setup.max_keycode);
-        let map = c
-            .get_keyboard_mapping(min, max.saturating_sub(min) + 1)
-            .map_err(|error| error.to_string())?
-            .reply()
-            .map_err(|error| error.to_string())?;
-        Ok(Self::from_table(
-            min,
-            usize::from(map.keysyms_per_keycode),
-            map.keysyms,
-        ))
-    }
-
     pub fn from_table(min: u8, per: usize, syms: Vec<u32>) -> Self {
         Self { min, per, syms }
     }

@@ -4,7 +4,12 @@
 //! sends that draft through the same preview/keep/revert transaction the CLI
 //! and the launcher use. It owns no profile store and runs no display daemon.
 
-use crate::{backend, keyboard, text, theme, watch};
+use crate::{backend, keyboard, theme, watch};
+use nirukit::canvas::{Canvas as Tile, Rect};
+use nirukit::shell::{self, Frame, Redraw};
+use nirukit::text::Text;
+use nirukit::x::{Kind, Pointer, X};
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use x11rb::{
     connection::Connection,
@@ -2906,56 +2911,82 @@ struct Drag {
     guide_y: Option<i32>,
 }
 
-#[derive(Clone, Copy)]
-struct Cursors {
-    normal: Cursor,
-    fleur: Cursor,
-    hand: Cursor,
+/// One drawing operation of a frame. A frame is laid out once, as before,
+/// and its operations are then painted into every tile NIRUKIT asks for.
+enum Op {
+    Fill(Rect, u32),
+    /// A text box: its background, then the text clipped to the box.
+    Label {
+        r: Rect,
+        text: String,
+        fg: u32,
+        bg: u32,
+        size: f32,
+    },
+    /// What the following operations are clipped to.
+    Clip(Rect),
+}
+
+fn rect_of(r: Rectangle) -> Rect {
+    Rect::new(
+        i32::from(r.x),
+        i32::from(r.y),
+        i32::from(r.width),
+        i32::from(r.height),
+    )
+}
+
+/// A second X connection for what NIRUKIT's own does not do: reading the
+/// RandR fingerprint without probing, and the identify overlays.
+struct Aux {
+    c: RustConnection,
+    root: Window,
+    gc: Gcontext,
+    depth: u8,
+}
+
+impl Aux {
+    fn connect() -> Option<Self> {
+        let (c, screen) = x11rb::connect(None).ok()?;
+        let s = &c.setup().roots[screen];
+        let (root, depth) = (s.root, s.root_depth);
+        let gc = c.generate_id().ok()?;
+        c.create_gc(gc, root, &CreateGCAux::new().graphics_exposures(0))
+            .ok()?;
+        // RandR answers the 1.3 requests once the client said it speaks 1.3.
+        c.randr_query_version(1, 3).ok()?.reply().ok()?;
+        Some(Self { c, root, gc, depth })
+    }
 }
 
 /// Centre the first window on the screen. A floating dialog that starts at
 /// 0,0 looks like a utility popup under the bar, not a settings window.
-fn initial_position(screen_width: u16, screen_height: u16) -> (i16, i16) {
+pub fn initial_position(screen_width: u16, screen_height: u16) -> (i16, i16) {
     let x = (i32::from(screen_width) - i32::from(WIDTH)) / 2;
     let y = (i32::from(screen_height) - i32::from(HEIGHT)) / 2;
     (x.max(0) as i16, y.max(0) as i16)
 }
 
-/// WM_NORMAL_HINTS for the window. Only the minimum size is advertised:
-/// setting PMaxSize with a placeholder 1x1 made NIRUWM clamp the whole dialog
-/// to a tiny window. No resize increments are needed for a pixel-layout UI.
-fn window_size_hints() -> [u32; 18] {
-    let mut hints = [0u32; 18];
-    hints[0] = 1 << 4; // PMinSize
-    hints[5] = u32::from(SMALLEST_WIDTH);
-    hints[6] = u32::from(SMALLEST_HEIGHT);
-    hints
-}
-
 pub struct App {
-    c: RustConnection,
-    win: Window,
-    gc: Gcontext,
-    back: Pixmap,
+    /// RandR reads and identify overlays (see [`Aux`]).
+    aux: Option<Aux>,
     w: u16,
     h: u16,
-    root: Window,
-    depth: u8,
-    image_lsb: bool,
     pub palette: theme::Palette,
-    font: text::Font,
+    /// The suite font from NIRUKIT, for the theme's font file.
+    text: RefCell<Option<Text>>,
+    font_path: Option<Option<String>>,
+    /// The background the window was last given, so a theme change sets it.
+    window_bg: Option<u32>,
     keys: keyboard::Keys,
     /// RandR change notifications are selected on the root window.
     randr: bool,
-    wm_protocols: Atom,
-    wm_delete_window: Atom,
     drag: Option<Drag>,
     pan_drag: Option<(i16, i16, f32, f32)>,
     zoom: f32,
     pan: (f32, f32),
     hover: Option<Hit>,
-    cursors: Option<Cursors>,
-    cursor: Option<Cursor>,
+    pointer: Pointer,
     overlays: Vec<Window>,
     identify_until: Option<Instant>,
     /// D6: how far the compact layout is scrolled.
@@ -2966,175 +2997,96 @@ pub struct App {
     last_click: Option<(Hit, Instant)>,
     /// Painting is clipped to this (the compact viewport) when set.
     base_clip: std::cell::Cell<Option<Rectangle>>,
+    /// The frame being painted.
+    ops: RefCell<Vec<Op>>,
 }
 
 impl App {
-    pub fn open() -> Result<Self, String> {
-        let (c, screen) = x11rb::connect(None).map_err(|e| e.to_string())?;
-        let root = c.setup().roots[screen].root;
-        let root_geometry = c
-            .get_geometry(root)
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?;
-        let depth = root_geometry.depth;
-        if ![24, 32].contains(&depth) {
-            return Err(format!(
-                "NIRU Display needs a 24 or 32-bit screen, this one is {depth}"
-            ));
-        }
-        let image_lsb =
-            c.setup().image_byte_order == x11rb::protocol::xproto::ImageOrder::LSB_FIRST;
-        let palette = theme::load();
-        let font = text::Font::load(palette);
-        let keys = keyboard::Keys::load(&c)?;
-        let win = c.generate_id().map_err(|e| e.to_string())?;
-        let gc = c.generate_id().map_err(|e| e.to_string())?;
-        let back = c.generate_id().map_err(|e| e.to_string())?;
-        let (initial_x, initial_y) = initial_position(root_geometry.width, root_geometry.height);
-        c.create_window(
-            COPY_DEPTH_FROM_PARENT,
-            win,
-            root,
-            initial_x,
-            initial_y,
-            WIDTH,
-            HEIGHT,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            0,
-            &CreateWindowAux::new()
-                .background_pixel(palette.background)
-                .event_mask(
-                    EventMask::EXPOSURE
-                        | EventMask::KEY_PRESS
-                        | EventMask::BUTTON_PRESS
-                        | EventMask::BUTTON_RELEASE
-                        | EventMask::POINTER_MOTION
-                        | EventMask::STRUCTURE_NOTIFY,
-                ),
-        )
-        .map_err(|e| e.to_string())?;
-        c.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))
-            .map_err(|e| e.to_string())?;
-        c.create_pixmap(depth, back, root, WIDTH, HEIGHT)
-            .map_err(|e| e.to_string())?;
-        c.change_property8(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_NAME,
-            AtomEnum::STRING,
-            APP_NAME.as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
-        let atom = |name: &str| -> Result<Atom, String> {
-            c.intern_atom(false, name.as_bytes())
-                .map_err(|e| e.to_string())?
-                .reply()
-                .map(|reply| reply.atom)
-                .map_err(|e| e.to_string())
-        };
-        c.change_property8(
-            PropMode::REPLACE,
-            win,
-            atom("_NET_WM_NAME")?,
-            atom("UTF8_STRING")?,
-            APP_NAME.as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
-        c.change_property8(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            format!("{APP_ID}\0{APP_ID}\0").as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            atom("_NET_WM_PID")?,
-            AtomEnum::CARDINAL,
-            &[std::process::id()],
-        )
-        .map_err(|e| e.to_string())?;
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            atom("_NET_WM_WINDOW_TYPE")?,
-            AtomEnum::ATOM,
-            &[atom("_NET_WM_WINDOW_TYPE_DIALOG")?],
-        )
-        .map_err(|e| e.to_string())?;
-        let hints = window_size_hints();
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_NORMAL_HINTS,
-            AtomEnum::WM_SIZE_HINTS,
-            &hints,
-        )
-        .map_err(|e| e.to_string())?;
-        // Interned once: the close handler compares against these.
-        let wm_protocols = atom("WM_PROTOCOLS")?;
-        let wm_delete_window = atom("WM_DELETE_WINDOW")?;
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            wm_protocols,
-            AtomEnum::ATOM,
-            &[wm_delete_window],
-        )
-        .map_err(|e| e.to_string())?;
-        let cursors = load_cursors(&c);
-        // D1: hotplug and layout changes arrive as RandR events instead of
-        // a status read (and an xrandr reprobe) every two seconds.
-        let randr = c
-            .randr_query_version(1, 3)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .is_some()
-            && c.randr_select_input(
-                root,
-                randr::NotifyMask::SCREEN_CHANGE
-                    | randr::NotifyMask::OUTPUT_CHANGE
-                    | randr::NotifyMask::CRTC_CHANGE
-                    | randr::NotifyMask::OUTPUT_PROPERTY,
-            )
-            .map(|cookie| cookie.check().is_ok())
-            .unwrap_or(false);
-        c.map_window(win).map_err(|e| e.to_string())?;
-        c.sync().map_err(|e| e.to_string())?;
-        Ok(Self {
-            c,
-            win,
-            gc,
-            back,
+    fn new() -> Self {
+        Self {
+            aux: None,
             w: WIDTH,
             h: HEIGHT,
-            root,
-            depth,
-            image_lsb,
-            palette,
-            font,
-            keys,
-            randr,
-            wm_protocols,
-            wm_delete_window,
+            palette: theme::Palette::fallback(),
+            text: RefCell::new(None),
+            font_path: None,
+            window_bg: None,
+            keys: keyboard::Keys::default(),
+            randr: false,
             drag: None,
             pan_drag: None,
             zoom: 1.0,
             pan: (0.0, 0.0),
             hover: None,
-            cursors,
-            cursor: None,
+            pointer: Pointer::Arrow,
             overlays: Vec::new(),
             identify_until: None,
             scroll: 0,
             hover_rect: std::cell::Cell::new(None),
             last_click: None,
             base_clip: std::cell::Cell::new(None),
-        })
+            ops: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The palette and the font of the desktop theme NIRUKIT read.
+    fn set_theme(&mut self, theme: &nirukit::theme::Theme) {
+        self.palette = theme::Palette::from_kit(&theme.palette);
+        if self.font_path.as_ref() != Some(&theme.font_path) {
+            let text = Text::new(theme.font_path.as_deref())
+                .or_else(|_| Text::new(None))
+                .ok();
+            *self.text.borrow_mut() = text;
+            self.font_path = Some(theme.font_path.clone());
+        }
+    }
+
+    /// Lay out and record one frame (see [`Op`]).
+    fn record(&self, state: &State, help: bool) {
+        self.ops.borrow_mut().clear();
+        self.base_clip.set(None);
+        let ui = self.ui(state);
+        let _ = self.paint(state, &ui, help);
+    }
+
+    /// Paint the recorded frame into one tile.
+    fn replay(&self, cv: &mut Tile) {
+        let mut text = self.text.borrow_mut();
+        cv.unclip();
+        for op in self.ops.borrow().iter() {
+            match op {
+                Op::Fill(r, colour) => cv.fill(*r, *colour),
+                Op::Clip(r) => cv.set_clip(*r),
+                Op::Label {
+                    r,
+                    text: s,
+                    fg,
+                    bg,
+                    size,
+                } => {
+                    if !cv.sees(r) {
+                        continue;
+                    }
+                    cv.fill(*r, *bg);
+                    if let Some(t) = text.as_mut() {
+                        let keep = cv.clip();
+                        cv.set_clip(keep.intersect(r));
+                        let size = t.size(*size);
+                        t.draw_subpixel(cv, r.x, r.y, s, size, *fg);
+                        cv.set_clip(keep);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pointer shape over what the mouse is on.
+    fn pointer_for(hover: Option<Hit>) -> Pointer {
+        match hover {
+            Some(Hit::Monitor(_)) => Pointer::Move,
+            Some(Hit::NameField) | None => Pointer::Arrow,
+            Some(_) => Pointer::Hand,
+        }
     }
 
     /// The layout of everything at the window's current size and view.
@@ -3183,17 +3135,18 @@ impl App {
         if !self.randr {
             return None;
         }
-        let res = self
+        let aux = self.aux.as_ref()?;
+        let res = aux
             .c
-            .randr_get_screen_resources_current(self.root)
+            .randr_get_screen_resources_current(aux.root)
             .ok()?
             .reply()
             .ok()?;
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (res.timestamp, res.config_timestamp).hash(&mut hash);
-        if let Some(geometry) = self
+        if let Some(geometry) = aux
             .c
-            .get_geometry(self.root)
+            .get_geometry(aux.root)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
         {
@@ -3202,7 +3155,7 @@ impl App {
         let crtcs: Vec<_> = res
             .crtcs
             .iter()
-            .filter_map(|crtc| self.c.randr_get_crtc_info(*crtc, res.config_timestamp).ok())
+            .filter_map(|crtc| aux.c.randr_get_crtc_info(*crtc, res.config_timestamp).ok())
             .collect();
         for cookie in crtcs {
             if let Ok(info) = cookie.reply() {
@@ -3222,7 +3175,7 @@ impl App {
             .outputs
             .iter()
             .filter_map(|output| {
-                self.c
+                aux.c
                     .randr_get_output_info(*output, res.config_timestamp)
                     .ok()
             })
@@ -3235,28 +3188,12 @@ impl App {
         Some(hash.finish())
     }
 
-    fn resize_backing(&mut self) -> Result<(), String> {
-        let pixmap = self.c.generate_id().map_err(|e| e.to_string())?;
-        self.c
-            .create_pixmap(self.depth, pixmap, self.root, self.w, self.h)
-            .map_err(|e| e.to_string())?;
-        let old = std::mem::replace(&mut self.back, pixmap);
-        let _ = self.c.free_pixmap(old);
-        Ok(())
-    }
-
     fn fill(&self, colour: u32, rect: Rectangle) -> Result<(), String> {
         if rect.width == 0 || rect.height == 0 {
             return Ok(());
         }
-        self.c
-            .change_gc(self.gc, &ChangeGCAux::new().foreground(colour))
-            .map_err(|e| e.to_string())?;
-        self.c
-            .poly_fill_rectangle(self.back, self.gc, &[rect])
-            .map_err(|e| e.to_string())?
-            .check()
-            .map_err(|e| e.to_string())
+        self.ops.borrow_mut().push(Op::Fill(rect_of(rect), colour));
+        Ok(())
     }
 
     fn outline(&self, rect: Rectangle, thickness: u16, colour: u32) -> Result<(), String> {
@@ -3359,42 +3296,6 @@ impl App {
         Ok(())
     }
 
-    fn upload_to(
-        &self,
-        target: Window,
-        x: i16,
-        y: i16,
-        w: u16,
-        h: u16,
-        pixels: &[u8],
-    ) -> Result<(), String> {
-        let bgr = self.image_lsb;
-        let mut data = Vec::with_capacity(pixels.len());
-        for chunk in pixels.chunks_exact(4) {
-            if bgr {
-                data.extend([chunk[2], chunk[1], chunk[0], 255]);
-            } else {
-                data.extend([chunk[0], chunk[1], chunk[2], 255]);
-            }
-        }
-        self.c
-            .put_image(
-                ImageFormat::Z_PIXMAP,
-                target,
-                self.gc,
-                w,
-                h,
-                x,
-                y,
-                0,
-                self.depth,
-                data.as_slice(),
-            )
-            .map_err(|e| e.to_string())?
-            .check()
-            .map_err(|e| e.to_string())
-    }
-
     fn label_on(
         &self,
         x: i16,
@@ -3404,11 +3305,18 @@ impl App {
         bg: u32,
         size: f32,
     ) -> Result<(), String> {
-        let (w, h, pixels) = self.font.size(size).render(text, colour, bg);
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
-        self.upload_to(self.back, x, y, w as u16, h as u16, &pixels)
+        // A box as wide as the text and as tall as the font, filled with
+        // `bg`: the text is drawn on that, never on what lies under it.
+        let w = self.text_width(text, size).ceil().max(1.0) as i32;
+        let h = self.text_height(size) as i32;
+        self.ops.borrow_mut().push(Op::Label {
+            r: Rect::new(i32::from(x), i32::from(y), w, h),
+            text: text.to_string(),
+            fg: colour,
+            bg,
+            size,
+        });
+        Ok(())
     }
 
     fn label(&self, x: i16, y: i16, text: &str, colour: u32, size: f32) -> Result<(), String> {
@@ -3416,7 +3324,29 @@ impl App {
     }
 
     fn text_width(&self, text: &str, size: f32) -> f32 {
-        self.font.size(size).width(text)
+        let mut font = self.text.borrow_mut();
+        let Some(t) = font.as_mut() else {
+            return 0.0;
+        };
+        let size = t.size(size);
+        text.chars().map(|c| t.advance(c, size)).sum()
+    }
+
+    /// The height of a line of text: the font's ascent and descent, each
+    /// rounded up to whole pixels.
+    fn text_height(&self, size: f32) -> u32 {
+        let mut font = self.text.borrow_mut();
+        let Some(t) = font.as_mut() else {
+            return 1;
+        };
+        let size = t.size(size);
+        let descent = t.descent(size).ceil().abs() as i32;
+        (size.ascent + descent).max(1) as u32
+    }
+
+    /// True when the font can draw `c` (else a plain fallback is used).
+    fn has(&self, c: char) -> bool {
+        self.text.borrow_mut().as_mut().is_some_and(|t| t.has(c))
     }
 
     fn fit_text(&self, text: &str, size: f32, max_width: f32) -> String {
@@ -3535,7 +3465,7 @@ impl App {
                 self.palette.border
             },
         )?;
-        let (_, text_h, _) = self.font.size(13.0).render(text, fg, fill);
+        let text_h = self.text_height(13.0);
         let y = rect.y + (i16::try_from(rect.height).unwrap_or(0) - text_h as i16) / 2;
         let padding = if rect.width < 40 { 3 } else { 8 };
         self.label_fit(
@@ -3551,7 +3481,7 @@ impl App {
 
     fn badge(&self, rect: Rectangle, text: &str, fill: u32, fg: u32) -> Result<(), String> {
         self.fill(fill, rect)?;
-        let (_, text_h, _) = self.font.size(12.0).render(text, fg, fill);
+        let text_h = self.text_height(12.0);
         let y = rect.y + (i16::try_from(rect.height).unwrap_or(0) - text_h as i16) / 2;
         self.label_fit(
             rect.x + 4,
@@ -3579,11 +3509,8 @@ impl App {
             Some(base) => intersect(rect, base),
             None => rect,
         };
-        self.c
-            .set_clip_rectangles(ClipOrdering::UNSORTED, self.gc, 0, 0, &[rect])
-            .map_err(|e| e.to_string())?
-            .check()
-            .map_err(|e| e.to_string())
+        self.ops.borrow_mut().push(Op::Clip(rect_of(rect)));
+        Ok(())
     }
 
     /// Back to the base clip: the compact viewport, or the whole window.
@@ -3594,38 +3521,15 @@ impl App {
             width: self.w,
             height: self.h,
         };
-        self.c
-            .set_clip_rectangles(
-                ClipOrdering::UNSORTED,
-                self.gc,
-                0,
-                0,
-                &[self.base_clip.get().unwrap_or(full)],
-            )
-            .map_err(|e| e.to_string())?
-            .check()
-            .map_err(|e| e.to_string())
+        self.ops
+            .borrow_mut()
+            .push(Op::Clip(rect_of(self.base_clip.get().unwrap_or(full))));
+        Ok(())
     }
 
     fn set_base_clip(&self, rect: Option<Rectangle>) -> Result<(), String> {
         self.base_clip.set(rect);
         self.unclip()
-    }
-
-    fn set_cursor(&mut self, cursor: Option<Cursor>) -> Result<(), String> {
-        if cursor == self.cursor {
-            return Ok(());
-        }
-        if let Some(cursor) = cursor {
-            self.c
-                .change_window_attributes(
-                    self.win,
-                    &ChangeWindowAttributesAux::new().cursor(cursor),
-                )
-                .map_err(|e| e.to_string())?;
-            self.cursor = Some(cursor);
-        }
-        Ok(())
     }
 
     fn identify(&mut self, state: &State) -> Result<(), String> {
@@ -3670,61 +3574,47 @@ impl App {
         if groups.is_empty() {
             return Err("No active screen to identify.".into());
         }
-        let opacity = self
-            .c
+        let Some(aux) = self.aux.as_ref() else {
+            return Err("Cannot open the identify windows.".into());
+        };
+        let c = &aux.c;
+        let opacity = c
             .intern_atom(false, b"_NET_WM_WINDOW_OPACITY")
             .map_err(|e| e.to_string())?
             .reply()
             .map(|reply| reply.atom)
             .map_err(|e| e.to_string())?;
+        let mut overlays = Vec::new();
         for (rect, labels) in groups {
-            let win = self.c.generate_id().map_err(|e| e.to_string())?;
+            let win = c.generate_id().map_err(|e| e.to_string())?;
             let bg = self.palette.accent;
-            self.c
-                .create_window(
-                    COPY_DEPTH_FROM_PARENT,
-                    win,
-                    self.root,
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    0,
-                    WindowClass::INPUT_OUTPUT,
-                    0,
-                    &CreateWindowAux::new()
-                        .override_redirect(1)
-                        .background_pixel(bg),
-                )
-                .map_err(|e| e.to_string())?;
-            self.c
-                .change_property32(
-                    PropMode::REPLACE,
-                    win,
-                    opacity,
-                    AtomEnum::CARDINAL,
-                    &[u32::MAX],
-                )
-                .map_err(|e| e.to_string())?;
-            self.c.map_window(win).map_err(|e| e.to_string())?;
-            self.c
-                .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
-                .map_err(|e| e.to_string())?;
-            self.c
-                .set_clip_rectangles(
-                    ClipOrdering::UNSORTED,
-                    self.gc,
-                    0,
-                    0,
-                    &[Rectangle {
-                        x: 0,
-                        y: 0,
-                        width: rect.width,
-                        height: rect.height,
-                    }],
-                )
-                .map_err(|e| e.to_string())?
-                .check()
+            c.create_window(
+                COPY_DEPTH_FROM_PARENT,
+                win,
+                aux.root,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .override_redirect(1)
+                    .background_pixel(bg),
+            )
+            .map_err(|e| e.to_string())?;
+            overlays.push(win);
+            c.change_property32(
+                PropMode::REPLACE,
+                win,
+                opacity,
+                AtomEnum::CARDINAL,
+                &[u32::MAX],
+            )
+            .map_err(|e| e.to_string())?;
+            c.map_window(win).map_err(|e| e.to_string())?;
+            c.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
                 .map_err(|e| e.to_string())?;
             let mut size = (f32::from(rect.height) / (labels.len() as f32 + 2.0)).clamp(24.0, 96.0);
             let max_width = (f32::from(rect.width) - 40.0).max(1.0);
@@ -3736,47 +3626,52 @@ impl App {
                 size *= 0.9;
             }
             let gap = (size as i32 / 3).max(4);
-            let heights: Vec<i32> = labels
-                .iter()
-                .map(|label| {
-                    self.font
-                        .size(size)
-                        .render(label, self.palette.background, bg)
-                        .1 as i32
-                })
-                .collect();
-            let total = heights.iter().sum::<i32>() + gap * labels.len().saturating_sub(1) as i32;
+            let height = self.text_height(size) as i32;
+            let total = height * labels.len() as i32 + gap * labels.len().saturating_sub(1) as i32;
             let mut y = (i32::from(rect.height) - total) / 2;
-            for (label, height) in labels.iter().zip(heights) {
+            for label in &labels {
                 let label = self.fit_text(label, size, max_width);
-                let (w, h, pixels) =
-                    self.font
-                        .size(size)
-                        .render(&label, self.palette.background, bg);
-                let x = (i32::from(rect.width) - w as i32) / 2;
-                self.upload_to(
+                let w = self.text_width(&label, size).ceil().max(1.0) as i32;
+                // The label on its own background, sent as one picture.
+                let mut cv = Tile::new(w, height);
+                cv.fill(Rect::new(0, 0, w, height), bg);
+                if let Some(t) = self.text.borrow_mut().as_mut() {
+                    let px = t.size(size);
+                    t.draw_subpixel(&mut cv, 0, 0, &label, px, self.palette.background);
+                }
+                let x = (i32::from(rect.width) - w) / 2;
+                c.put_image(
+                    ImageFormat::Z_PIXMAP,
                     win,
+                    aux.gc,
+                    w as u16,
+                    height as u16,
                     x.max(0) as i16,
                     y.max(0) as i16,
-                    w as u16,
-                    h as u16,
-                    &pixels,
-                )?;
-                y += height.max(h as i32) + gap;
+                    0,
+                    aux.depth,
+                    cv.as_bytes(),
+                )
+                .map_err(|e| e.to_string())?;
+                y += height + gap;
             }
-            self.overlays.push(win);
         }
-        self.unclip()?;
+        let flushed = c.flush().map_err(|e| e.to_string());
+        self.overlays = overlays;
         self.identify_until = Some(Instant::now() + Duration::from_secs(4));
-        self.c.flush().map_err(|e| e.to_string())
+        flushed
     }
 
     fn clear_identify(&mut self) -> Result<(), String> {
-        for window in self.overlays.drain(..) {
-            let _ = self.c.destroy_window(window);
-        }
         self.identify_until = None;
-        self.c.flush().map_err(|e| e.to_string())
+        let Some(aux) = self.aux.as_ref() else {
+            self.overlays.clear();
+            return Ok(());
+        };
+        for window in self.overlays.drain(..) {
+            let _ = aux.c.destroy_window(window);
+        }
+        aux.c.flush().map_err(|e| e.to_string())
     }
 
     fn identity_text(state: &State, name: &str) -> String {
@@ -3999,7 +3894,7 @@ impl App {
         };
         self.fill(self.palette.background, layout.rect)?;
         self.outline(layout.rect, 1, self.palette.accent)?;
-        let check = if self.font.has('\u{2713}') {
+        let check = if self.has('\u{2713}') {
             "\u{2713}"
         } else {
             "*"
@@ -4541,7 +4436,7 @@ impl App {
                 selected
                     .map(|output| output.rotation.as_str())
                     .unwrap_or("normal"),
-                if self.font.has('\u{25be}') {
+                if self.has('\u{25be}') {
                     " \u{25be}"
                 } else {
                     " v"
@@ -4558,7 +4453,7 @@ impl App {
             usable(Hit::Identify),
             self.palette.surface,
         )?;
-        let arrow = if self.font.has('\u{25be}') {
+        let arrow = if self.has('\u{25be}') {
             " \u{25be}"
         } else {
             " v"
@@ -5180,69 +5075,6 @@ impl App {
         }
         Ok(())
     }
-
-    fn flush(&self) -> Result<(), String> {
-        self.c
-            .copy_area(self.back, self.win, self.gc, 0, 0, 0, 0, self.w, self.h)
-            .map_err(|e| e.to_string())?;
-        self.c.flush().map_err(|e| e.to_string())
-    }
-}
-
-fn load_cursors(c: &RustConnection) -> Option<Cursors> {
-    let font = c.generate_id().ok()?;
-    c.open_font(font, b"cursor").ok()?.check().ok()?;
-    let make = |glyph: u16| -> Option<Cursor> {
-        let cursor = c.generate_id().ok()?;
-        // Each shape in the cursor font is followed by its mask. With the
-        // shape as its own mask the white outline was lost and the pointer
-        // was a black arrow, hard to see on a dark theme.
-        c.create_glyph_cursor(
-            cursor,
-            font,
-            font,
-            glyph,
-            cursor_mask(glyph),
-            0,
-            0,
-            0,
-            0xffff,
-            0xffff,
-            0xffff,
-        )
-        .ok()?
-        .check()
-        .ok()?;
-        Some(cursor)
-    };
-    Some(Cursors {
-        normal: make(68)?,
-        fleur: make(52)?,
-        hand: make(60)?,
-    })
-}
-
-/// The mask glyph of a cursor font shape: the next one.
-fn cursor_mask(glyph: u16) -> u16 {
-    glyph + 1
-}
-
-/// Wait until the X socket, the worker's wake pipe or the file watcher has
-/// something, or until `timeout` (`None`: no timeout at all).
-fn wait_for_input(fds: &[libc::c_int], timeout: Option<Duration>) {
-    let mut polls: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|fd| libc::pollfd {
-            fd: *fd,
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
-    let ms = timeout
-        .map(|t| t.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32)
-        .unwrap_or(-1);
-    // SAFETY: a live array of pollfd structures and its length.
-    let _ = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, ms) };
 }
 
 /// How often a running preview's status is read again, to notice a Keep or
@@ -5268,8 +5100,6 @@ struct Loop {
     reload_due: bool,
     /// A background status read is on the worker.
     background: bool,
-    /// The palette must be read again before the next paint.
-    theme: bool,
     last_preview_read: Instant,
     expiry_checked: bool,
     next_tick: Option<Instant>,
@@ -5286,20 +5116,23 @@ impl Loop {
             file_stamps: display_file_stamps(),
             reload_due: false,
             background: false,
-            theme: false,
             last_preview_read: Instant::now(),
             expiry_checked: false,
             next_tick: None,
         }
     }
 
-    /// How long the loop may sleep: until the next debounce, the identify
-    /// overlay's end or the preview's next second, or forever.
-    fn timeout(&self, app: &App, state: &State, now: Instant) -> Option<Duration> {
+    /// When the loop must look again: the next debounce, the identify
+    /// overlay's end or the preview's next second; `None` sleeps until
+    /// something happens. A recheck that is already due waits for the
+    /// worker instead of waking the loop again and again.
+    /// The times are absolute: one that has passed stays in the past, so
+    /// the loop sees it is due.
+    fn timeout(&self, app: &App, state: &State) -> Option<Instant> {
         let mut at: Vec<Instant> = Vec::new();
         for debounce in [&self.randr, &self.files] {
-            if let Some(left) = debounce.timeout(now) {
-                at.push(now + left);
+            if let Some(due) = debounce.due_at() {
+                at.push(due);
             }
         }
         if let Some(until) = app.identify_until {
@@ -5309,16 +5142,16 @@ impl Loop {
             if let Some(tick) = self.next_tick {
                 at.push(tick);
             }
-            at.push(self.last_preview_read + PREVIEW_RECHECK);
+            if !self.reload_due {
+                at.push(self.last_preview_read + PREVIEW_RECHECK);
+            }
             if let Some(deadline) = state.preview_deadline() {
                 if !self.expiry_checked {
                     at.push(deadline + PREVIEW_GRACE);
                 }
             }
         }
-        at.into_iter()
-            .min()
-            .map(|when| when.saturating_duration_since(now))
+        at.into_iter().min()
     }
 }
 
@@ -5338,36 +5171,57 @@ fn next_second(deadline: Instant, now: Instant) -> Instant {
     now + step
 }
 
-pub fn run(app: &mut App, state: &mut State) -> Result<(), String> {
-    use std::os::unix::io::AsRawFd;
-    let wake = std::sync::Arc::new(watch::Wake::new()?);
-    let mut worker: backend::Worker<After> = {
-        let wake = wake.clone();
-        backend::Worker::start(move || wake.notify())
-    };
-    let mut watcher = watch::Watcher::new().ok();
-    if let Some(watcher) = watcher.as_mut() {
-        watcher.set(watch::watched_dirs());
-    }
-    let mut guard = watch::StampGuard::default();
-    guard.record(app.stamps());
-    let mut lp = Loop::new();
-    let mut last_theme = Instant::now();
-    let mut pending: Option<Event> = None;
-    loop {
-        // 1. Every X event that is queued.
-        loop {
-            let event = match pending.take() {
-                Some(event) => event,
-                None => match app.c.poll_for_event().map_err(|e| e.to_string())? {
-                    Some(event) => event,
-                    None => break,
-                },
-            };
-            handle_event(app, state, &mut lp, event)?;
+/// The folders NIRUKIT watches besides the theme's: `niructl`'s profile and
+/// preview files, and the nearest existing parent of such a folder while it
+/// does not exist, so its creation is noticed.
+fn watch_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    for dir in [watch::config_dir(), watch::state_dir()] {
+        if !dir.is_dir() {
+            if let Some(parent) = dir.ancestors().skip(1).find(|p| p.is_dir()) {
+                dirs.push(parent.to_path_buf());
+            }
         }
-        // 2. Answers from the worker.
-        wake.drain();
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// The window as NIRUKIT runs it: the view, the draft, the loop's
+/// bookkeeping and the worker that runs `niructl`.
+pub struct Display {
+    app: App,
+    state: State,
+    lp: Loop,
+    worker: backend::Worker<After>,
+    guard: watch::StampGuard,
+}
+
+impl Display {
+    fn new(state: State) -> Self {
+        let waker = shell::waker();
+        Self {
+            app: App::new(),
+            state,
+            lp: Loop::new(),
+            worker: backend::Worker::start(move || waker.wake()),
+            guard: watch::StampGuard::default(),
+        }
+    }
+
+    /// What has to happen after every event: answers from the worker, the
+    /// debounces and the preview clock, a background status read, the jobs
+    /// waiting to run, and the end of the identify overlay. A repaint when
+    /// anything changed.
+    fn pump(&mut self) -> Redraw {
+        let Self {
+            app,
+            state,
+            lp,
+            worker,
+            guard,
+        } = self;
+        // 1. Answers from the worker.
         while let Some(done) = worker.try_recv() {
             if done.after.background() {
                 lp.background = false;
@@ -5384,19 +5238,7 @@ pub fn run(app: &mut App, state: &mut State) -> Result<(), String> {
             }
             lp.dirty = true;
         }
-        // 3. Files niructl writes, and the theme.
-        if let Some(watcher) = watcher.as_mut() {
-            let changes = watcher.drain();
-            if changes.theme {
-                lp.theme = true;
-                lp.dirty = true;
-            }
-            if changes.display {
-                lp.files.note(Instant::now());
-            }
-            watcher.set(watch::watched_dirs());
-        }
-        // 4. Debounces and the preview clock.
+        // 2. Debounces and the preview clock.
         let now = Instant::now();
         if lp.randr.take(now) {
             lp.randr_check = true;
@@ -5421,7 +5263,7 @@ pub fn run(app: &mut App, state: &mut State) -> Result<(), String> {
         } else {
             lp.next_tick = None;
         }
-        // 5. One background status read at a time, never during a drag
+        // 3. One background status read at a time, never during a drag
         // (the drag holds output indices) and never behind an action, whose
         // own status read answers the same question.
         if !lp.background && !state.busy && state.outbox.is_empty() && app.drag.is_none() {
@@ -5443,52 +5285,211 @@ pub fn run(app: &mut App, state: &mut State) -> Result<(), String> {
         for (job, after) in state.outbox.drain(..) {
             worker.submit(job, after);
         }
-        if state.quit {
-            break;
-        }
         if let Some(until) = app.identify_until {
             if Instant::now() >= until {
                 let _ = app.clear_identify();
                 lp.dirty = true;
             }
         }
-        // 6. Paint.
-        if lp.dirty {
-            // Without inotify the palette is read again on repaints, at most
-            // every 750 ms, as before.
-            if lp.theme || (watcher.is_none() && last_theme.elapsed() >= Duration::from_millis(750))
-            {
-                app.palette = theme::load();
-                last_theme = Instant::now();
-                lp.theme = false;
-            }
-            let ui = app.ui(state);
-            app.paint(state, &ui, lp.help)?;
-            app.flush()?;
-            lp.dirty = false;
+        if std::mem::take(&mut lp.dirty) {
+            Redraw::Full
         } else {
-            app.c.flush().map_err(|e| e.to_string())?;
+            Redraw::None
         }
-        // 7. Sleep until something happens. Replies read while painting may
-        // have queued events that poll(2) would not see.
-        if let Some(event) = app.c.poll_for_event().map_err(|e| e.to_string())? {
-            pending = Some(event);
-            continue;
-        }
-        let mut fds = vec![app.c.stream().as_raw_fd(), wake.fd()];
-        if let Some(watcher) = watcher.as_ref() {
-            fds.push(watcher.fd());
-        }
-        wait_for_input(&fds, lp.timeout(app, state, Instant::now()));
     }
-    Ok(())
+
+    /// The window's background follows the theme (seen while it resizes).
+    fn set_background(&mut self, x: &X) {
+        let bg = self.app.palette.background;
+        if self.app.window_bg != Some(bg) {
+            self.app.window_bg = Some(bg);
+            let _ = x.c.change_window_attributes(
+                x.win,
+                &ChangeWindowAttributesAux::new().background_pixel(bg),
+            );
+        }
+    }
+}
+
+impl shell::App for Display {
+    fn paint(&mut self, f: &mut Frame) {
+        self.app.replay(f.cv);
+    }
+
+    fn dirty(&mut self, out: &mut Vec<Rect>) {
+        out.push(Rect::new(
+            0,
+            0,
+            i32::from(self.app.w),
+            i32::from(self.app.h),
+        ));
+    }
+
+    fn resize(&mut self, w: i32, h: i32) {
+        // D6: paint for the real size, even when a tiling layout makes the
+        // window smaller than its minimum.
+        let w = w.clamp(1, i32::from(u16::MAX)) as u16;
+        let h = h.clamp(1, i32::from(u16::MAX)) as u16;
+        if w != self.app.w || h != self.app.h {
+            self.app.w = w;
+            self.app.h = h;
+            self.app.scroll_by(0);
+        }
+    }
+
+    fn prepare(&mut self, _text: &mut Text, theme: &nirukit::theme::Theme) {
+        self.app.set_theme(theme);
+        self.app.record(&self.state, self.lp.help);
+    }
+
+    fn key(&mut self, _k: &shell::KeyEv) -> Redraw {
+        Redraw::None
+    }
+
+    fn mouse(&mut self, _m: shell::Mouse) -> Redraw {
+        Redraw::None
+    }
+
+    fn poll(&mut self) -> Redraw {
+        self.pump()
+    }
+
+    fn next_tick(&self) -> Option<Instant> {
+        self.lp.timeout(&self.app, &self.state)
+    }
+
+    fn tick(&mut self) -> Redraw {
+        self.pump()
+    }
+
+    fn visible(&mut self, _v: bool) {}
+
+    fn title(&self) -> &str {
+        APP_NAME
+    }
+
+    fn pointer(&self) -> Pointer {
+        self.app.pointer
+    }
+
+    fn wants_quit(&self) -> bool {
+        self.state.quit
+    }
+
+    fn files_changed(&mut self) -> Redraw {
+        // The profile file or the preview transaction may have changed;
+        // their stamps decide after the debounce. The theme is NIRUKIT's.
+        self.lp.files.note(Instant::now());
+        self.pump()
+    }
+
+    fn keyboard(&mut self, min_keycode: u8, per: u8, keysyms: &[u32]) {
+        // setxkbmap and every other keymap change: the whole table again,
+        // so Shift and AltGr stay right.
+        self.app.keys = keyboard::Keys::from_table(min_keycode, usize::from(per), keysyms.to_vec());
+    }
+
+    fn opened(&mut self, x: &mut X) {
+        let theme = nirukit::theme::load(x.root_theme().as_deref());
+        self.app.set_theme(&theme);
+        self.set_background(x);
+        // A dialog, as before: the window manager floats it.
+        if let Some(dialog) =
+            x.c.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DIALOG")
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+        {
+            let _ = x.c.change_property32(
+                PropMode::REPLACE,
+                x.win,
+                x.atoms.net_wm_window_type,
+                AtomEnum::ATOM,
+                &[dialog.atom],
+            );
+        }
+        // D1: hotplug and layout changes arrive as RandR events instead of
+        // a status read (and an xrandr reprobe) every two seconds.
+        self.app.randr =
+            x.c.randr_query_version(1, 3)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some()
+                && x.c
+                    .randr_select_input(
+                        x.root,
+                        randr::NotifyMask::SCREEN_CHANGE
+                            | randr::NotifyMask::OUTPUT_CHANGE
+                            | randr::NotifyMask::CRTC_CHANGE
+                            | randr::NotifyMask::OUTPUT_PROPERTY,
+                    )
+                    .map(|cookie| cookie.check().is_ok())
+                    .unwrap_or(false);
+        self.app.aux = Aux::connect();
+        self.guard.record(self.app.stamps());
+    }
+
+    fn event(&mut self, x: &mut X, ev: &Event) -> Option<Redraw> {
+        self.set_background(x);
+        let ours = match ev {
+            Event::RandrScreenChangeNotify(_)
+            | Event::RandrNotify(_)
+            | Event::KeyPress(_)
+            | Event::ButtonPress(_)
+            | Event::ButtonRelease(_)
+            | Event::MotionNotify(_) => true,
+            Event::ClientMessage(e) => {
+                e.type_ == x.atoms.wm_protocols
+                    && e.format == 32
+                    && e.data.as_data32()[0] == x.atoms.wm_delete
+            }
+            _ => false,
+        };
+        if !ours {
+            return None;
+        }
+        if let Err(err) = handle_event(&mut self.app, &mut self.state, &mut self.lp, ev) {
+            eprintln!("nirudisplay: {err}");
+            self.state.quit = true;
+        }
+        x.set_pointer(self.app.pointer);
+        Some(self.pump())
+    }
+}
+
+/// Open the window and run it until it closes.
+pub fn run(state: State, started: Instant) -> Result<(), String> {
+    let (c, screen) = x11rb::connect(None).map_err(|e| format!("cannot open a window: {e}"))?;
+    let s = &c.setup().roots[screen];
+    let depth = s.root_depth;
+    if ![24, 32].contains(&depth) {
+        return Err(format!(
+            "cannot open a window: NIRU Display needs a 24 or 32-bit screen, this one is {depth}"
+        ));
+    }
+    let (x, y) = initial_position(s.width_in_pixels, s.height_in_pixels);
+    let mut display = Display::new(state);
+    let opts = shell::Opts {
+        title: APP_NAME,
+        class: APP_ID,
+        size: (WIDTH, HEIGHT),
+        pos: (i32::from(x), i32::from(y)),
+        // Only the minimum size is advertised: a placeholder maximum made
+        // NIRUWM clamp the whole dialog to a tiny window.
+        min: (i32::from(SMALLEST_WIDTH), i32::from(SMALLEST_HEIGHT)),
+        kind: Kind::Normal,
+        icon: |_| Vec::new(),
+        watch: watch_dirs(),
+        claim: None,
+        conn: Some((c, screen)),
+    };
+    shell::run(&mut display, opts, started).map_err(|e| e.to_string())
 }
 
 fn handle_event(
     app: &mut App,
     state: &mut State,
     lp: &mut Loop,
-    event: Event,
+    event: &Event,
 ) -> Result<(), String> {
     if !matches!(
         event,
@@ -5509,24 +5510,6 @@ fn handle_event(
             // A hotplug, a mode change or a property update. The stamp
             // check after the debounce decides whether it is news.
             lp.randr.note(Instant::now());
-        }
-        Event::ConfigureNotify(e) => {
-            // D6: paint for the real size, even when a tiling layout makes
-            // the window smaller than its minimum.
-            if e.width != app.w || e.height != app.h {
-                app.w = e.width.max(1);
-                app.h = e.height.max(1);
-                app.resize_backing()?;
-                app.scroll_by(0);
-                lp.dirty = true;
-            }
-        }
-        Event::MappingNotify(_) => {
-            // setxkbmap and every other keymap change: read the whole
-            // table again so Shift and AltGr stay right.
-            if let Ok(keys) = keyboard::Keys::load(&app.c) {
-                app.keys = keys;
-            }
         }
         Event::KeyPress(e) => {
             // Shortcuts compare against the key's base symbol, text against
@@ -5836,16 +5819,12 @@ fn handle_event(
             let hover = hit(state, &ui, e.event_x, e.event_y);
             if hover != app.hover {
                 app.hover = hover;
-                let cursor = app.cursors.map(|cursors| match hover {
-                    Some(Hit::Monitor(_)) => cursors.fleur,
-                    Some(Hit::NameField) | None => cursors.normal,
-                    Some(_) => cursors.hand,
-                });
-                app.set_cursor(cursor)?;
+                app.pointer = App::pointer_for(hover);
                 lp.dirty = true;
             }
         }
-        Event::ClientMessage(e) if is_close_request(&e, app.wm_protocols, app.wm_delete_window) => {
+        // Only WM_DELETE_WINDOW reaches here (see `Display::event`).
+        Event::ClientMessage(_) => {
             if state.busy {
                 state.quit = true;
             } else {
@@ -5855,11 +5834,6 @@ fn handle_event(
         _ => {}
     }
     Ok(())
-}
-
-/// A `WM_PROTOCOLS` client message whose first value is `WM_DELETE_WINDOW`.
-fn is_close_request(e: &ClientMessageEvent, protocols: Atom, delete: Atom) -> bool {
-    e.type_ == protocols && e.format == 32 && e.data.as_data32()[0] == delete
 }
 
 fn request_close(state: &mut State) {
@@ -6234,14 +6208,6 @@ fn activate(app: &mut App, state: &mut State, ui: &Ui, action: Hit) -> Result<()
 mod tests {
     use super::*;
 
-    #[test]
-    fn pointers_keep_their_white_outline() {
-        // left_ptr, fleur and hand2 with the masks that follow them.
-        assert_eq!(cursor_mask(68), 69);
-        assert_eq!(cursor_mask(52), 53);
-        assert_eq!(cursor_mask(60), 61);
-    }
-
     fn output(name: &str, x: i32, y: i32, mode: &str) -> DraftOutput {
         DraftOutput {
             name: name.into(),
@@ -6532,18 +6498,6 @@ mod tests {
             ((1920 - 1120) / 2, (1200 - 760) / 2)
         );
         assert_eq!(super::initial_position(800, 600), (0, 0));
-    }
-
-    #[test]
-    fn normal_hints_advertise_only_a_sensible_minimum() {
-        let hints = super::window_size_hints();
-        assert_eq!(hints[0], 1 << 4, "only PMinSize is set");
-        assert_eq!(hints[5], u32::from(super::SMALLEST_WIDTH));
-        assert_eq!(hints[6], u32::from(super::SMALLEST_HEIGHT));
-        assert_eq!(hints[7], 0, "no 1x1 maximum");
-        assert_eq!(hints[8], 0, "no 1x1 maximum");
-        assert_eq!(hints[9], 0, "no resize increment");
-        assert_eq!(hints[10], 0, "no resize increment");
     }
 
     #[test]
@@ -7132,6 +7086,22 @@ mod tests {
         state.apply_status(backend::Status::default(), false);
         assert_eq!(state.preview_seconds_left(Instant::now()), None);
         assert!(state.message.starts_with("Preview ended"));
+    }
+
+    #[test]
+    fn an_overdue_debounce_stays_due_for_the_event_loop() {
+        // NIRUKIT ticks when the time it is given has passed; a time
+        // computed from "now" would always lie just ahead of it.
+        let mut lp = Loop::new();
+        let state = State::new(backend::Status::default());
+        let app = App::new();
+        let now = Instant::now();
+        let past = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+        lp.randr.note(past);
+        let at = lp.timeout(&app, &state).unwrap();
+        assert!(at <= Instant::now());
+        assert!(lp.randr.take(Instant::now()));
+        assert_eq!(lp.timeout(&app, &state), None, "nothing left: sleep");
     }
 
     #[test]

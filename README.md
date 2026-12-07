@@ -119,8 +119,12 @@ automatic switching are in NIRUWM's
 The *Automatic* switch in the profile header turns automatic switching on or
 off; a profile with `auto = false` is kept out of it.
 
+The window follows the desktop's theme and font (NIRUWM's `theme` and
+`font_path`) and repaints when they change.
+
 `NIRUDISPLAY_NIRUCTL=/path/to/niructl` is a development override: when set, no
-other `niructl` is used.
+other `niructl` is used. `NIRUDISPLAY_TIMING=1` prints how long the first frame
+took.
 
 ## Files and paths
 
@@ -129,6 +133,7 @@ other `niructl` is used.
 | `~/.config/niruwm/displays.toml` | Profiles and the optional startup profile, owned by `niructl` |
 | `~/.local/state/niruwm/display-preview.toml` | Pending preview transaction, owned by `niructl` |
 | `~/.local/state/niruwm/display-memory.toml`, `display-auto.toml` | What automatic switching remembers and did last, owned by `niructl` |
+| `~/.cache/nirudisplay/` | The font file `fc-match` named, so later starts skip it |
 
 ## Troubleshooting
 
@@ -161,8 +166,10 @@ cargo test --locked --test xvfb -- --ignored   # needs Xvfb, xdotool, xwd, xrand
 
 The Xvfb test drives the window against a fixture `niructl` that records its
 arguments and input; it never touches a real display or profile. CI also builds
-and tests with Rust 1.85, the declared `rust-version`. Dependencies are already
-used across the suite: `x11rb`, `ab_glyph` and `serde_json`.
+and tests with Rust 1.85, the declared `rust-version`. The window is built on
+[NIRUKIT](https://github.com/nirucon/nirukit), the toolkit the NIRUX GUI apps
+share (theme, text, drawing and the event loop); the other dependencies,
+`x11rb` and `serde_json`, are used across the suite too.
 
 ## Status, disclaimer and how it's made
 
