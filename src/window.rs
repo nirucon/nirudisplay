@@ -7,6 +7,7 @@
 use crate::keymap::{self, K, Q};
 use crate::{backend, keyboard, theme, watch};
 use nirukit::canvas::{Canvas as Tile, Rect};
+use nirukit::icons as nf;
 use nirukit::keys::{Help, Keymap};
 use nirukit::look;
 use nirukit::shell::{self, Frame, Redraw};
@@ -3984,11 +3985,11 @@ impl App {
         };
         self.fill(self.palette.background, layout.rect)?;
         self.outline(layout.rect, 1, self.palette.accent)?;
-        let check = if self.has('\u{2713}') {
-            "\u{2713}"
-        } else {
-            "*"
-        };
+        // The Nirufont check, else the old check mark, else a star.
+        let check = [nf::CHECK, '\u{2713}']
+            .into_iter()
+            .find(|&c| self.has(c))
+            .map_or_else(|| "*".to_string(), String::from);
         for (index, row) in &layout.rows {
             let Some(item) = popover.items.get(*index) else {
                 continue;
@@ -4003,7 +4004,7 @@ impl App {
             self.fill(bg, *row)?;
             let y = row.y + 4;
             if item.checked {
-                self.label_on(row.x + 6, y, check, self.palette.accent, bg, 13.0)?;
+                self.label_on(row.x + 6, y, &check, self.palette.accent, bg, 13.0)?;
             }
             self.label_fit(
                 row.x + 24,
